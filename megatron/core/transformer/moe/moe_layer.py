@@ -18,6 +18,7 @@ from megatron.core.transformer.moe.token_dispatcher import (
     MoETokenDispatcher,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.profiling import profile_block
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 try:
@@ -175,10 +176,12 @@ class MoELayer(BaseMoELayer):
         hidden states are returned as a residual connection.
         """
         residual = hidden_states
-        probs, routing_map = self.router(hidden_states)
-        hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
-            hidden_states, routing_map, probs
-        )
+        with profile_block("M0_router"):
+            probs, routing_map = self.router(hidden_states)
+        with profile_block("M1_dispatch_preprocess"):
+            hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
+                hidden_states, routing_map, probs
+            )
         return hidden_states, probs, residual
 
     def dispatch(self, hidden_states: torch.Tensor, probs: torch.Tensor):
@@ -187,7 +190,8 @@ class MoELayer(BaseMoELayer):
         tokens and their associated probabilities to the devices hosting their assigned
         experts.
         """
-        return self.token_dispatcher.token_dispatch(hidden_states, probs)
+        with profile_block("M2_token_dispatch"):
+            return self.token_dispatcher.token_dispatch(hidden_states, probs)
 
     def shared_experts_compute(self, hidden_states: torch.Tensor):
         """Computes the output of the shared experts.
@@ -225,12 +229,17 @@ class MoELayer(BaseMoELayer):
         for each expert. It then passes the tokens through the local experts.
         The output from the experts is preprocessed for the combine step.
         """
-        dispatched_input, tokens_per_expert, permuted_probs = (
-            self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
-        )
-        expert_output, mlp_bias = self.experts(dispatched_input, tokens_per_expert, permuted_probs)
+        with profile_block("M3_dispatch_postprocess"):
+            dispatched_input, tokens_per_expert, permuted_probs = (
+                self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
+            )
+        with profile_block("M4_experts"):
+            expert_output, mlp_bias = self.experts(
+                dispatched_input, tokens_per_expert, permuted_probs
+            )
         assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
-        output = self.token_dispatcher.combine_preprocess(expert_output)
+        with profile_block("M5_combine_preprocess"):
+            output = self.token_dispatcher.combine_preprocess(expert_output)
 
         return output, mlp_bias
 
@@ -241,8 +250,9 @@ class MoELayer(BaseMoELayer):
         experts (e.g., via an All-to-All communication). It then adds the output
         from the shared expert if it exists.
         """
-        output = self.token_dispatcher.token_combine(output)
-        output = self.token_dispatcher.combine_postprocess(output)
+        with profile_block("M6_token_combine"):
+            output = self.token_dispatcher.token_combine(output)
+            output = self.token_dispatcher.combine_postprocess(output)
         if shared_expert_output is not None:
             output = output + shared_expert_output
         return output
